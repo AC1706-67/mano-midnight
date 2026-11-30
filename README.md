@@ -3,7 +3,12 @@
 A zero-knowledge credential system that lets someone prove they showed up, without
 revealing who they are.
 
-Built on Midnight with Compact. Submitted to the Midnight Buildathon, Wave 1.
+Built on Midnight with Compact. Submitted to the Midnight Buildathon, Wave 1 and Wave 3.
+
+**Wave 3 adds epoch-scoped revocation:** the issuing organization can close an attestation
+window so that every outstanding credential stops validating, without ever publishing a
+revocation list. See [Wave 3: epoch-scoped revocation](#wave-3-epoch-scoped-revocation).
+The Wave 1 state is tagged `wave1-submission`.
 
 ---
 
@@ -66,7 +71,7 @@ discarded — it never enters the issuer's private state, and staff never see it
 with a name.
 
 ```
-commitment = persistentHash([pad(32, "midnight-id:commitment"), sk])
+commitment = persistentHash([pad(32, "midnight-id:commitment"), sk, epoch])
 ```
 
 `enroll` is authorized. The issuer public key is pinned in the constructor as a `sealed`
@@ -122,6 +127,7 @@ export ledger credentialTree: HistoricMerkleTree<10, Bytes<32>>;
 export ledger usedNullifiers: Set<Bytes<32>>;
 export ledger enrollmentCount: Counter;
 export ledger totalCheckIns: Counter;
+export ledger currentEpoch: Counter;
 export sealed ledger issuerPk: Bytes<32>;
 ```
 
@@ -161,7 +167,7 @@ Three roles, two private state types, and one deliberate omission.
 
 | Role | Private state | Storage | Circuits |
 |---|---|---|---|
-| Issuer | `IssuerPrivateState` | LevelDB, own store | `enroll` |
+| Issuer | `IssuerPrivateState` | LevelDB, own store | `enroll`, `advanceEpoch` |
 | Participant | `ParticipantPrivateState` | In-memory only | `checkIn`, `verifyCredential` |
 | Verifier | none | none | reads ledger state |
 
@@ -183,6 +189,77 @@ The verifier is not a CLI mode in this submission. It needs no wallet, seed, or 
 server, while the CLI builds a wallet before anything else; wiring a wallet-free path was
 not worth the complexity for a role that reads two public counters.
 `deriveManoPublicState` is exported for it.
+
+---
+
+## Wave 3: epoch-scoped revocation
+
+Wave 1 had no way to take a credential back. A card that was lost, shared, or belonged to
+someone no longer in the program kept working forever. Wave 3 fixes that without adding a
+revocation list, because a published list of revoked credentials is itself a record of who
+left and when.
+
+### Design
+
+A `currentEpoch` counter is bound into the commitment preimage:
+
+```compact
+export pure circuit publicCommitment(sk: Bytes<32>, epoch: Bytes<32>): Bytes<32> {
+  return persistentHash<Vector<3, Bytes<32>>>(
+    [pad(32, "midnight-id:commitment"), sk, epoch]
+  );
+}
+```
+
+`checkIn` and `verifyCredential` derive the commitment from the **current** epoch on the
+ledger. A leaf enrolled in epoch N cannot match what the circuit derives in epoch N+1, so
+the existing `path.leaf == commitment` assertion rejects it, with no new check needed.
+
+`advanceEpoch` is issuer-only, using the same sealed-key assertion as `enroll`:
+
+```compact
+export circuit advanceEpoch(): [] {
+  assert(disclose(publicIssuerPk(issuerSk()) == issuerPk), "not the issuer");
+  currentEpoch.increment(1);
+}
+```
+
+- **Revocation by omission.** The organization closes the window and re-attests only the
+  participants who are still active. Nobody is named as removed.
+- **Re-attestation needs the participant present.** Only the card holder has the secret,
+  so staff cannot renew a credential on someone's behalf.
+- **The daily nullifier is deliberately not epoch-scoped.** If it were, advancing the
+  epoch mid-day would allow a second check-in on the same date.
+- **Off-chain encoding is single-sourced.** `contract/src/epoch.ts` converts the counter to
+  the exact `Bytes<32>` the circuit uses. If it drifts, check-in fails with "path does not
+  match credential", which looks exactly like an unenrolled card.
+
+### Verification (Wave 3)
+
+Four impure circuits compile on compactc 0.31: `enroll`, `checkIn`, `verifyCredential`,
+`advanceEpoch`, each with prover and verifier keys. **15 tests pass** in the Compact
+simulator, including:
+
+- advances the epoch when called by the issuer
+- rejects `advanceEpoch` from a caller holding no issuer secret key
+- revokes an outstanding credential when the epoch advances (same card, same real Merkle
+  path, new day: rejected, and `totalCheckIns` is unchanged)
+- restores access when the participant re-attests in the new epoch
+
+The API, CLI, and browser UI derive epoch-scoped commitments at enrollment, and the UI
+adds a guarded advance-epoch control for the issuer.
+
+**Not yet done:** the epoch contract has been verified in the simulator only. It has
+**not** been redeployed to Preprod; the Preprod artifacts below are from Wave 1.
+
+### Costs and caveats
+
+- Revocation latency is bounded at one epoch. A credential stays valid until the window
+  closes.
+- `enrollmentCount` now counts cumulative attestations, not the active roster.
+  Re-attesting a participant increments it again.
+- Advancing the epoch revokes everyone at once. Every active participant must re-attest
+  in person, which is an operational cost for staff.
 
 ---
 
@@ -233,7 +310,7 @@ assertion, locally, before the proof server was invoked — the same behaviour s
 now confirmed on a live network.
 
 Preprod timings are far slower than local: check-in took **83s** and verification **65s**,
-against ~24s locally. Proof generation dominates, and at a drop-in center serving on the
+against ~24s locally. Proof generation dominates, and at the scale it is designed for, on the
 order of 15,000 contacts a year, 83 seconds at the door is not viable. Reducing it is the
 main Wave 2 engineering problem.
 
@@ -348,7 +425,11 @@ that person. Acceptable for counting visits. Not acceptable for a milestone cred
 that has to survive to reach a housing provider, which is a Phase 2 problem.
 
 **The issuer key is a single point of failure.** Whoever holds it can enroll arbitrary
-commitments. One key per device limits the blast radius; there is no revocation.
+commitments and advance the epoch. One key per device limits the blast radius. Credential
+revocation now exists (Wave 3), but there is no way to revoke the issuer key itself.
+
+**Not piloted.** No participants use this system today. The roughly 15,000 contacts per
+year referenced above is the population it is designed for, not a population it serves.
 
 **The demo CLI prints the card secret to the logger** so it can be written onto a card by
 hand. That is correct for a local demo and wrong anywhere a real log sink is attached.
